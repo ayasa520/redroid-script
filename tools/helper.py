@@ -1,74 +1,98 @@
+"""Host detection and verified downloads. Importing this module has no side effects."""
+
+import hashlib
 import os
 import platform
-import subprocess
-import requests
-from tqdm import tqdm
-import hashlib
+import sys
+import time
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.error import HTTPError
+from urllib.parse import unquote, urlsplit
+from urllib.request import Request, urlopen
 
-def get_download_dir():
-    download_loc = ""
-    if os.environ.get("XDG_CACHE_HOME", None) is None:
-        download_loc = os.path.join('/', "home", os.environ.get("SUDO_USER", os.environ["USER"]), ".cache", "redroid", "downloads")
-    else:
-        download_loc = os.path.join(os.environ["XDG_CACHE_HOME"], "redroid", "downloads")
-    if not os.path.exists(download_loc):
-        os.makedirs(download_loc)
-    return download_loc
-
-def run(args):
-    result = subprocess.run(args=args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if result.stderr:
-        print(result.stderr.decode("utf-8"))
-        raise subprocess.CalledProcessError(
-                    returncode = result.returncode,
-                    cmd = result.args,
-                    stderr = result.stderr
-                )
-    return result
-
-def download_file(url, f_name):
-    md5 = ""
-    response = requests.get(url, stream=True)
-    total_size_in_bytes = int(response.headers.get('content-length', 0))
-    block_size = 1024  # 1 Kibibyte
-    progress_bar = tqdm(total=total_size_in_bytes, unit='iB', unit_scale=True)
-    with open(f_name, 'wb') as file:
-        for data in response.iter_content(block_size):
-            progress_bar.update(len(data))
-            file.write(data)
-    progress_bar.close()
-    with open(f_name, "rb") as f:
-        bytes = f.read()
-        md5 = hashlib.md5(bytes).hexdigest()
-    if total_size_in_bytes != 0 and progress_bar.n != total_size_in_bytes:
-        raise ValueError("Something went wrong while downloading")
-    return md5
 
 def host():
-    machine = platform.machine()
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86_64"
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    raise ValueError(f"ReDroid requires an amd64 or arm64 host, found {machine}")
 
-    mapping = {
-        "i686": ("x86", 32),
-        "x86_64": ("x86_64", 64),
-        "aarch64": ("arm64", 64),
-        "armv7l": ("arm", 32),
-        "armv8l": ("arm", 32)
-    }
-    if machine in mapping:
-        # if mapping[machine] == "x86_64":
-        #     with open("/proc/cpuinfo") as f:
-        #         if "sse4_2" not in f.read():
-        #             print("x86_64 CPU does not support SSE4.2, falling back to x86...")
-        #             return ("x86", 32)
-        return mapping[machine]
-    raise ValueError("platform.machine '" + machine + "'"
-                     " architecture is not supported")
 
-class bcolors:
-    RED = '\033[31m'
-    YELLOW = '\033[33m'
-    GREEN = '\033[32m'
-    ENDC = '\033[0m'
+def get_download_dir():
+    cache = os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache) / "redroid" / "downloads"
 
-def print_color(str, color):
-    print(color+str+bcolors.ENDC)
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fetch(url, output):
+    request = Request(url, headers={"User-Agent": "redroid-script/1"})
+    digest = hashlib.sha256()
+    with urlopen(request, timeout=45) as response:
+        if response.headers.get_content_type() == "text/html":
+            raise ValueError("Expected an archive, received an HTML page")
+        total = int(response.headers.get("Content-Length", "0"))
+        last = 0
+        interactive = sys.stderr.isatty()
+        for block in iter(lambda: response.read(256 * 1024), b""):
+            output.write(block)
+            digest.update(block)
+            if interactive and time.monotonic() - last > 0.15:
+                last = time.monotonic()
+                progress = f"{output.tell() / total:4.0%}" if total else ""
+                print(
+                    f"\r    {output.tell() / 2**20:6.1f} MiB  {progress}",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if last:
+            print(file=sys.stderr)
+        if total and output.tell() != total:
+            raise OSError(f"Incomplete download ({output.tell()} of {total} bytes)")
+    return digest.hexdigest()
+
+
+def download(source, cache=None):
+    """Keep a valid cache entry intact even on interruption or a failed update."""
+    if cache is None:
+        cache = get_download_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    name = Path(unquote(urlsplit(source.url).path)).name
+    target = cache / name
+    if target.is_file() and sha256(target) == source.sha256:
+        return target
+
+    # Keep the temporary file on the same filesystem for an atomic rename.
+    for attempt in range(3):
+        output = NamedTemporaryFile(dir=cache, suffix=".part", delete=False)
+        partial = Path(output.name)
+        try:
+            with output:
+                actual = _fetch(source.url, output)
+            if actual != source.sha256:
+                raise ValueError(
+                    f"SHA-256 mismatch for {source.url}\nExpected {source.sha256}\nReceived {actual}"
+                )
+            partial.replace(target)
+            return target
+        except (OSError, HTTPException) as error:
+            permanent = (
+                isinstance(error, HTTPError) and error.code < 500 and error.code not in (408, 429)
+            )
+            if permanent or attempt == 2:
+                raise OSError(f"Cannot download {name} from {source.url} ({error})") from error
+            print(f"    {error}. Retrying {name}…", file=sys.stderr)
+            time.sleep(2**attempt)
+        finally:
+            partial.unlink(missing_ok=True)
